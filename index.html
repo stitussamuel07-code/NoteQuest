@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NoteQuest – turn notes into a study game</title>
+<style>
+:root{--bg:#0f1220;--card:#1a1f36;--ink:#eef0ff;--mute:#9aa3c7;--acc:#7c5cff;--ok:#2ecc8f;--bad:#ff5c7a;--line:#2a3157}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+header{padding:24px;text-align:center}
+h1{margin:0;font-size:2rem}h1 span{color:var(--acc)}
+header p{color:var(--mute);margin:.3rem 0 0}
+main{max-width:820px;margin:0 auto;padding:0 16px 48px;display:grid;gap:16px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}
+textarea,input{width:100%;background:#12162b;color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:10px;font:inherit}
+textarea{min-height:170px;resize:vertical}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px}
+button{background:var(--acc);color:#fff;border:0;border-radius:10px;padding:10px 16px;font:inherit;font-weight:600;cursor:pointer}
+button.ghost{background:transparent;border:1px solid var(--line);color:var(--ink)}
+button.ok{background:var(--ok);color:#06281b}button.bad{background:var(--bad)}
+button:disabled{opacity:.5;cursor:default}
+label{color:var(--mute);font-size:.9rem}
+.stats{display:flex;gap:18px;color:var(--mute);font-size:.9rem;flex-wrap:wrap}
+.stats b{color:var(--ink)}
+.bar{height:8px;background:#12162b;border-radius:99px;overflow:hidden;margin:10px 0}
+.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),var(--ok));width:0;transition:width .3s}
+.q{font-size:1.25rem;min-height:3.5em}
+.q mark{background:var(--acc);color:#fff;border-radius:6px;padding:0 .4em}
+.fb{min-height:1.6em;margin-top:8px;font-weight:600}
+.hide{display:none}
+small{color:var(--mute)}
+</style>
+</head>
+<body>
+<header>
+  <h1>Note<span>Quest</span></h1>
+  <p>Paste your notes. Get flashcards. Beat the forgetting curve.</p>
+</header>
+<main>
+  <section class="panel">
+    <textarea id="notes" placeholder="Paste study notes or an article here…"></textarea>
+    <div class="row">
+      <button id="gen">Generate cards (offline)</button>
+      <button id="genAI" class="ghost">Generate with Claude</button>
+      <button id="sample" class="ghost">Load sample</button>
+      <button id="reset" class="ghost">Clear deck</button>
+    </div>
+    <div class="row">
+      <label for="key">Optional Anthropic API key (stays in your browser):</label>
+      <input id="key" type="password" placeholder="sk-ant-…" autocomplete="off">
+    </div>
+    <small id="msg"></small>
+  </section>
+
+  <section class="panel" id="study">
+    <div class="stats">
+      <span>Deck: <b id="sDeck">0</b></span>
+      <span>Due: <b id="sDue">0</b></span>
+      <span>Mastered: <b id="sMast">0</b></span>
+      <span>Streak: <b id="sStreak">0</b></span>
+      <span>XP: <b id="sXp">0</b></span>
+    </div>
+    <div class="bar"><i id="bar"></i></div>
+    <div id="empty" style="color:var(--mute)">No cards yet. Generate some above to start.</div>
+    <div id="game" class="hide">
+      <div class="q" id="q"></div>
+      <div class="row">
+        <input id="ans" placeholder="Type your answer…" autocomplete="off">
+        <button id="check">Check</button>
+        <button id="show" class="ghost">Show answer</button>
+      </div>
+      <div class="fb" id="fb"></div>
+      <div class="row hide" id="grade">
+        <button class="bad" id="again">Again</button>
+        <button class="ok" id="good">Got it</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const STOP = new Set("the a an and or but of to in on for with as by at from is are was were be been being this that these those it its into than then so such not no can could may might will would should has have had do does did which who whom whose what when where why how also their there they them he she his her we our you your i about over under between during after before more most other some any each many much very".split(" "));
+// Leitner boxes: box -> days until next review
+const INTERVALS = [0, 1, 3, 7, 14];
+const SAMPLE = `Photosynthesis is the process by which plants convert light energy into chemical energy stored in glucose. It takes place in the chloroplasts, which contain the green pigment chlorophyll. The light-dependent reactions occur in the thylakoid membranes and produce ATP and NADPH. The Calvin cycle occurs in the stroma and uses ATP and NADPH to fix carbon dioxide into glucose. Oxygen is released as a by-product when water molecules are split during the light-dependent reactions. Stomata are tiny pores on leaves that allow carbon dioxide to enter and oxygen to leave.`;
+
+const EMPTY = '{"cards":[],"xp":0,"streak":0,"lastDay":null}';
+let state;
+try { state = JSON.parse(localStorage.getItem("notequest") || EMPTY); } catch (e) { state = JSON.parse(EMPTY); }
+let current = null, revealed = false;
+const save = () => { try { localStorage.setItem("notequest", JSON.stringify(state)); } catch (e) {} };
+const today = () => Math.floor(Date.now() / 864e5);
+
+// ---------- Offline card generation (frequency-scored cloze deletion) ----------
+function localCards(text, max = 12) {
+  const sents = (text.replace(/\s+/g, " ").match(/[^.!?]+[.!?]+/g) || [text]).map(s => s.trim()).filter(s => s.split(" ").length >= 6);
+  const freq = {};
+  text.toLowerCase().match(/[a-z][a-z-]{2,}/g)?.forEach(w => { if (!STOP.has(w)) freq[w] = (freq[w] || 0) + 1; });
+  const scored = sents.map(s => {
+    const ws = (s.toLowerCase().match(/[a-z][a-z-]{2,}/g) || []).filter(w => !STOP.has(w));
+    return { s, score: ws.reduce((a, w) => a + (freq[w] || 0), 0) / Math.sqrt(ws.length + 1) };
+  }).sort((a, b) => b.score - a.score).slice(0, max);
+  return scored.map(({ s }) => {
+    const words = [...s.matchAll(/[A-Za-z][A-Za-z-]{3,}/g)].filter(m => !STOP.has(m[0].toLowerCase()));
+    if (!words.length) return null;
+    // prefer rare-in-document, longer words as the blank
+    const pick = words.sort((a, b) => ((freq[a[0].toLowerCase()] || 1) - (freq[b[0].toLowerCase()] || 1)) || b[0].length - a[0].length)[0];
+    const q = s.slice(0, pick.index) + "_____" + s.slice(pick.index + pick[0].length);
+    return { q, a: pick[0] };
+  }).filter(Boolean);
+}
+
+// ---------- Claude generation (optional, direct from browser) ----------
+async function aiCards(text, key) {
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" },
+    body: JSON.stringify({
+      model: "claude-sonnet-5-5", max_tokens: 2000,
+      messages: [{ role: "user", content: "Create 10 study flashcards from these notes. Answers must be short (1-4 words). Reply with ONLY a JSON array of {\"q\":string,\"a\":string}.\n\nNOTES:\n" + text.slice(0, 12000) }]
+    })
+  });
+  if (!res.ok) throw new Error("API error " + res.status);
+  const data = await res.json();
+  const raw = data.content[0].text;
+  return JSON.parse(raw.slice(raw.indexOf("["), raw.lastIndexOf("]") + 1));
+}
+
+function addCards(list) {
+  const have = new Set(state.cards.map(c => c.q));
+  let n = 0;
+  for (const c of list) if (c.q && c.a && !have.has(c.q)) { state.cards.push({ q: c.q, a: String(c.a), box: 0, due: today() }); n++; }
+  save(); render(); next();
+  return n;
+}
+
+// ---------- Study loop ----------
+function dueCards() { return state.cards.filter(c => c.due <= today()); }
+function next() {
+  const due = dueCards();
+  current = due.length ? due[Math.floor(Math.random() * due.length)] : null;
+  revealed = false;
+  $("ans").value = ""; $("fb").textContent = ""; $("grade").classList.add("hide");
+  $("game").classList.toggle("hide", !current);
+  $("empty").classList.toggle("hide", !!current);
+  $("empty").textContent = state.cards.length ? "🎉 All caught up! Come back tomorrow for more reviews." : "No cards yet. Generate some above to start.";
+  if (current) {
+    $("q").innerHTML = current.q.replace("_____", "<mark>?</mark>");
+    $("ans").focus();
+  }
+}
+function norm(s) { return s.toLowerCase().replace(/[^a-z0-9 ]/g, "").trim(); }
+function reveal(correct) {
+  revealed = true;
+  $("fb").style.color = correct ? "var(--ok)" : "var(--bad)";
+  $("fb").textContent = (correct ? "✔ Correct! " : "Answer: ") + current.a;
+  $("grade").classList.remove("hide");
+  if (correct) { $("again").classList.add("hide"); } else { $("again").classList.remove("hide"); }
+  $("good").textContent = correct ? "Next" : "Got it anyway";
+}
+function grade(ok) {
+  if (ok) { current.box = Math.min(current.box + 1, INTERVALS.length - 1); state.xp += 10 + current.box * 5; bumpStreak(); }
+  else { current.box = 0; }
+  current.due = today() + INTERVALS[current.box];
+  if (!ok) current.due = today(); // stay due this session
+  save(); render(); next();
+}
+function bumpStreak() {
+  const t = today();
+  if (state.lastDay === t) return;
+  state.streak = state.lastDay === t - 1 ? state.streak + 1 : 1;
+  state.lastDay = t;
+}
+function render() {
+  const c = state.cards;
+  $("sDeck").textContent = c.length;
+  $("sDue").textContent = dueCards().length;
+  const m = c.filter(x => x.box >= 3).length;
+  $("sMast").textContent = m;
+  $("sStreak").textContent = state.streak;
+  $("sXp").textContent = state.xp;
+  $("bar").style.width = (c.length ? m / c.length * 100 : 0) + "%";
+}
+
+// ---------- Wiring ----------
+$("sample").onclick = () => { $("notes").value = SAMPLE; };
+$("gen").onclick = () => {
+  const t = $("notes").value.trim();
+  if (t.length < 60) return $("msg").textContent = "Paste a bit more text first (at least a few sentences).";
+  const n = addCards(localCards(t));
+  $("msg").textContent = n + " new cards added.";
+};
+$("genAI").onclick = async () => {
+  const t = $("notes").value.trim(), k = $("key").value.trim();
+  if (t.length < 60) return $("msg").textContent = "Paste a bit more text first.";
+  if (!k) return $("msg").textContent = "Add an Anthropic API key, or use offline generation.";
+  $("genAI").disabled = true; $("msg").textContent = "Asking Claude…";
+  try { $("msg").textContent = addCards(await aiCards(t, k)) + " new cards added by Claude."; }
+  catch (e) { $("msg").textContent = "Claude failed (" + e.message + "). Falling back to offline."; $("msg").textContent += " " + addCards(localCards(t)) + " cards added."; }
+  $("genAI").disabled = false;
+};
+$("reset").onclick = () => { if (confirm("Delete all cards and progress?")) { state = { cards: [], xp: 0, streak: 0, lastDay: null }; save(); render(); next(); } };
+$("check").onclick = () => { if (!current || revealed) return; reveal(norm($("ans").value) === norm(current.a)); if (norm($("ans").value) === norm(current.a)) $("good").focus(); };
+$("show").onclick = () => { if (current && !revealed) reveal(false); };
+$("again").onclick = () => grade(false);
+$("good").onclick = () => grade(true);
+$("ans").addEventListener("keydown", e => { if (e.key === "Enter") $("check").click(); });
+render(); next();
+</script>
+</body>
+</html>
