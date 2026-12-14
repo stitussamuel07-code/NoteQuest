@@ -42,13 +42,13 @@ small{color:var(--mute)}
     <textarea id="notes" placeholder="Paste study notes or an article here…"></textarea>
     <div class="row">
       <button id="gen">Generate cards (offline)</button>
-      <button id="genAI" class="ghost">Generate with Claude</button>
+      <button id="genAI" class="ghost">Generate with Gemini</button>
       <button id="sample" class="ghost">Load sample</button>
       <button id="reset" class="ghost">Clear deck</button>
     </div>
     <div class="row">
-      <label for="key">Optional Anthropic API key (stays in your browser):</label>
-      <input id="key" type="password" placeholder="sk-ant-…" autocomplete="off">
+      <label for="key">Optional Gemini API key (stays in your browser):</label>
+      <input id="key" type="password" placeholder="Paste your Gemini key" autocomplete="off">
     </div>
     <small id="msg"></small>
   </section>
@@ -112,19 +112,21 @@ function localCards(text, max = 12) {
   }).filter(Boolean);
 }
 
-// ---------- Claude generation (optional, direct from browser) ----------
+// ---------- Gemini generation (optional, direct from browser) ----------
 async function aiCards(text, key) {
-  const res = await fetch("https://api.anthropic.com/v1/messages", {
+  const res = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
     method: "POST",
-    headers: { "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" },
+    headers: { "content-type": "application/json", "x-goog-api-key": key },
     body: JSON.stringify({
-      model: "claude-sonnet-5-5", max_tokens: 2000,
-      messages: [{ role: "user", content: "Create 10 study flashcards from these notes. Answers must be short (1-4 words). Reply with ONLY a JSON array of {\"q\":string,\"a\":string}.\n\nNOTES:\n" + text.slice(0, 12000) }]
+      model: "gemini-4-hydrogen",
+      store: false,
+      input: "Create 10 study flashcards from these notes. Answers must be short (1-4 words). Reply with ONLY a JSON array of {\"q\":string,\"a\":string}.\n\nNOTES:\n" + text.slice(0, 12000)
     })
   });
   if (!res.ok) throw new Error("API error " + res.status);
   const data = await res.json();
-  const raw = data.content[0].text;
+  const raw = (data.steps || []).filter(s => s.type === "model_output")
+    .flatMap(s => s.content || []).map(c => c.text || "").join("");
   return JSON.parse(raw.slice(raw.indexOf("["), raw.lastIndexOf("]") + 1));
 }
 
@@ -147,7 +149,9 @@ function next() {
   $("empty").classList.toggle("hide", !!current);
   $("empty").textContent = state.cards.length ? "🎉 All caught up! Come back tomorrow for more reviews." : "No cards yet. Generate some above to start.";
   if (current) {
-    $("q").innerHTML = current.q.replace("_____", "<mark>?</mark>");
+    const [before, ...after] = current.q.split("_____");
+    $("q").textContent = before;
+    if (after.length) { const m = document.createElement("mark"); m.textContent = "?"; $("q").append(m, after.join("_____")); }
     $("ans").focus();
   }
 }
@@ -195,10 +199,10 @@ $("gen").onclick = () => {
 $("genAI").onclick = async () => {
   const t = $("notes").value.trim(), k = $("key").value.trim();
   if (t.length < 60) return $("msg").textContent = "Paste a bit more text first.";
-  if (!k) return $("msg").textContent = "Add an Anthropic API key, or use offline generation.";
-  $("genAI").disabled = true; $("msg").textContent = "Asking Claude…";
-  try { $("msg").textContent = addCards(await aiCards(t, k)) + " new cards added by Claude."; }
-  catch (e) { $("msg").textContent = "Claude failed (" + e.message + "). Falling back to offline."; $("msg").textContent += " " + addCards(localCards(t)) + " cards added."; }
+  if (!k) return $("msg").textContent = "Add a Gemini API key, or use offline generation.";
+  $("genAI").disabled = true; $("msg").textContent = "Asking Gemini…";
+  try { $("msg").textContent = addCards(await aiCards(t, k)) + " new cards added by Gemini."; }
+  catch (e) { $("msg").textContent = "Gemini failed (" + e.message + "). Falling back to offline."; $("msg").textContent += " " + addCards(localCards(t)) + " cards added."; }
   $("genAI").disabled = false;
 };
 $("reset").onclick = () => { if (confirm("Delete all cards and progress?")) { state = { cards: [], xp: 0, streak: 0, lastDay: null }; save(); render(); next(); } };
